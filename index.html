@@ -43,8 +43,20 @@
       transition: transform 0.15s ease, box-shadow 0.15s ease;
       cursor: pointer; position: relative;
       flex-shrink: 0;
+      -webkit-touch-callout: none;
+      -webkit-user-select: none;
+      user-select: none;
+      touch-action: manipulation;
     }
     .card:active { transform: scale(0.95); }
+
+    /* 订单卡牌额外样式 */
+    .order-card {
+      cursor: pointer;
+    }
+    .order-card:active {
+      transform: scale(0.95);
+    }
 
     /* 野生菌牌 - 高辨识度配色 */
     .mushroom-card {
@@ -299,6 +311,22 @@
       0%, 100% { box-shadow: 0 0 10px rgba(250, 204, 21, 0.5), 0 0 20px rgba(250, 204, 21, 0.3); }
       50% { box-shadow: 0 0 20px rgba(250, 204, 21, 0.8), 0 0 40px rgba(250, 204, 21, 0.5); }
     }
+
+    /* ========== 移动端优化：甩碗店订单可点击提示 ========== */
+    .highlight-orders .order-card {
+      cursor: pointer;
+      transition: transform 0.15s ease, box-shadow 0.15s ease;
+    }
+    .highlight-orders .order-card:active {
+      transform: scale(0.92);
+      box-shadow: 0 0 30px rgba(250, 204, 21, 0.9);
+    }
+
+    /* 确保订单区在最上层 */
+    #public-orders {
+      position: relative;
+      z-index: 10;
+    }
   </style>
 </head>
 
@@ -349,7 +377,7 @@
       <!-- 中间：3张公共订单 -->
       <div class="flex flex-col items-center gap-1">
         <span class="text-white/50 text-xs font-bold">悬赏订单</span>
-        <div id="public-orders" class="flex gap-3">
+        <div id="public-orders" class="flex gap-3 relative z-10">
           <div class="order-card bg-white/10 border-dashed border-white/30">
             <span class="text-white/30 text-base">空</span>
           </div>

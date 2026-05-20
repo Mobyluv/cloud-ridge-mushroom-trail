@@ -1085,9 +1085,13 @@ function endTurn() {
 
 function bindLongPress(el, cardData, type) {
   let timer = null;
-  const THRESHOLD = 400;
+  let touchStartTime = 0;
+  let isLongPress = false;
+  const LONG_PRESS_THRESHOLD = 500; // 长按阈值 500ms
+  const SHORT_PRESS_THRESHOLD = 200; // 短按阈值 200ms
 
   const showZoom = () => {
+    isLongPress = true;
     const content = $('#card-zoom-content');
 
     if (type === 'mushroom') {
@@ -1140,11 +1144,46 @@ function bindLongPress(el, cardData, type) {
   const hideZoom = () => $('#card-zoom-overlay').classList.remove('visible');
   const clear = () => { if (timer) { clearTimeout(timer); timer = null; } };
 
-  el.addEventListener('touchstart', (e) => { e.preventDefault(); timer = setTimeout(showZoom, THRESHOLD); }, { passive: false });
-  el.addEventListener('touchend', () => { clear(); hideZoom(); });
+  // Touch events with time tracking
+  el.addEventListener('touchstart', (e) => {
+    touchStartTime = Date.now();
+    isLongPress = false;
+    timer = setTimeout(showZoom, LONG_PRESS_THRESHOLD);
+  }, { passive: true });
+
+  el.addEventListener('touchend', (e) => {
+    const touchDuration = Date.now() - touchStartTime;
+    clear();
+    hideZoom();
+
+    // 短按（< 200ms）：触发点击选择
+    if (!isLongPress && touchDuration < SHORT_PRESS_THRESHOLD) {
+      // 手动触发点击事件
+      el.click();
+    }
+    // 长按（> 500ms）：仅放大，不触发选择
+  });
+
   el.addEventListener('touchcancel', () => { clear(); hideZoom(); });
-  el.addEventListener('mousedown', (e) => { e.preventDefault(); timer = setTimeout(showZoom, THRESHOLD); });
-  el.addEventListener('mouseup', () => { clear(); hideZoom(); });
+
+  // Mouse events for desktop
+  el.addEventListener('mousedown', (e) => {
+    touchStartTime = Date.now();
+    isLongPress = false;
+    timer = setTimeout(showZoom, LONG_PRESS_THRESHOLD);
+  });
+
+  el.addEventListener('mouseup', (e) => {
+    const touchDuration = Date.now() - touchStartTime;
+    clear();
+    hideZoom();
+
+    // 短按触发点击
+    if (!isLongPress && touchDuration < SHORT_PRESS_THRESHOLD) {
+      // 让原生 click 事件处理
+    }
+  });
+
   el.addEventListener('mouseleave', () => { clear(); hideZoom(); });
 }
 
