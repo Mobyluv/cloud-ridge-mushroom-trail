@@ -53,6 +53,9 @@ const GameState = {
   specialStateData: {} // 临时数据存储
 };
 
+// 长按标志位：防止长按松手后触发幽灵 click
+let isLongPressAction = false;
+
 // ======================== 2. 工具函数 ========================
 
 function shuffle(arr) {
@@ -472,6 +475,12 @@ function parseCostToBadges(cost) {
 // ======================== 6. 点击路由 ========================
 
 function handleMushroomClick(cardData, source, index) {
+  // 幽灵点击拦截：长按放大后松手不触发选择
+  if (isLongPressAction) {
+    isLongPressAction = false;
+    return;
+  }
+
   // specialState 处理
   if (GameState.specialState === 'take_public' && source === 'public') {
     executeTakePublic(cardData);
@@ -499,6 +508,12 @@ function handleMushroomClick(cardData, source, index) {
 }
 
 function handleOrderClick(cardData, source) {
+  // 幽灵点击拦截：长按放大后松手不触发选择
+  if (isLongPressAction) {
+    isLongPressAction = false;
+    return;
+  }
+
   // 甩碗店效果拦截：free_take_order 状态下点击公共订单
   if (GameState.specialState === 'free_take_order' && source === 'public-order') {
     executeFreeTakeOrder(cardData);
@@ -906,99 +921,159 @@ function executeExchangePublic(cardData) {
   // 映月居是 Free Action，不结束回合
 }
 
-// ======================== 13. 消耗检查与扣除（支持 perm_substitute） ========================
+// ======================== 13. 消耗检查与扣除（支持 perm_substitute 2换1） ========================
 
-function checkCost(hand, order, playerData) {
-  const cost = order.cost;
+/**
+ * 解析订单的 cost 字符串，返回结构化的需求对象
+ * @returns {{ anyLow: number, anyMedium: number, anyHigh: number, specifics: [{name, count}] }}
+ */
+function parseOrderCost(cost) {
+  const result = { anyLow: 0, anyMedium: 0, anyHigh: 0, specifics: [] };
 
-  // 解析需求
+  if (!cost || cost === '无消耗' || cost === '无') return result;
+
+  // 解析任意等级需求
   const anyLowMatch = cost.match(/任意低级[×x](\d+)/i);
   const anyMediumMatch = cost.match(/任意中级[×x](\d+)/i);
   const anyHighMatch = cost.match(/任意高级[×x](\d+)/i);
+  result.anyLow = anyLowMatch ? parseInt(anyLowMatch[1]) : 0;
+  result.anyMedium = anyMediumMatch ? parseInt(anyMediumMatch[1]) : 0;
+  result.anyHigh = anyHighMatch ? parseInt(anyHighMatch[1]) : 0;
 
-  const needAnyLow = anyLowMatch ? parseInt(anyLowMatch[1]) : 0;
-  const needAnyMedium = anyMediumMatch ? parseInt(anyMediumMatch[1]) : 0;
-  const needAnyHigh = anyHighMatch ? parseInt(anyHighMatch[1]) : 0;
-
-  // 检查指定菌种需求
-  const specificNeeds = [];
+  // 解析指定菌种需求
   const specificMatches = [...cost.matchAll(/([^+×x\s]+)[×x](\d+)/gi)];
   for (const match of specificMatches) {
     const name = match[1].trim();
     const count = parseInt(match[2]);
     if (name.startsWith('任意')) continue;
-    specificNeeds.push({ name, count });
+    result.specifics.push({ name, count });
   }
 
-  // 计算可用资源
-  let availableLow = hand.filter(c => c.level === 'low').length;
-  let availableMedium = hand.filter(c => c.level === 'medium').length;
-  let availableHigh = hand.filter(c => c.level === 'high').length;
-
-  // 检查指定菌种
-  for (const need of specificNeeds) {
-    const haveCount = hand.filter(c => c.name === need.name).length;
-    if (haveCount < need.count) {
-      // 尝试使用 perm_substitute（2换1）
-      const hasSubstitute = playerData.finishedOrders.some(o => o.effect_id === 'perm_substitute');
-      if (hasSubstitute) {
-        const shortage = need.count - haveCount;
-        // 需要 2*shortage 张任意菌子作为替代
-        const totalAvailable = availableLow + availableMedium + availableHigh;
-        if (totalAvailable >= shortage * 2) {
-          // 标记为可替代
-          continue;
-        }
-      }
-      return false;
-    }
-  }
-
-  // 检查任意等级需求
-  if (availableLow < needAnyLow) {
-    // 尝试用其他等级替代（如果有 perm_substitute）
-    const hasSubstitute = playerData.finishedOrders.some(o => o.effect_id === 'perm_substitute');
-    if (!hasSubstitute || (availableMedium + availableHigh) < (needAnyLow - availableLow) * 2) {
-      return false;
-    }
-  }
-
-  if (availableMedium < needAnyMedium) return false;
-  if (availableHigh < needAnyHigh) return false;
-
-  return true;
+  return result;
 }
 
+/**
+ * 检查玩家手牌是否能支付订单消耗
+ * 算法：
+ *   1. 统计手牌中低/中/高级数量
+ *   2. 读取订单需求
+ *   3. 计算 missing（缺少的总卡数）和 leftover（溢出的可用卡数）
+ *   4. 若 missing > 0 且拥有阿婆馆效果，检查 leftover >= missing * 2
+ */
+function checkCost(hand, order, playerData) {
+  const costReq = parseOrderCost(order.cost);
+
+  // 步骤 1：统计手牌
+  const playerLow = hand.filter(c => c.level === 'low').length;
+  const playerMid = hand.filter(c => c.level === 'medium').length;
+  const playerHigh = hand.filter(c => c.level === 'high').length;
+
+  // 步骤 2：计算总需求和已满足数量
+  let totalCostLow = costReq.anyLow;
+  let totalCostMid = costReq.anyMedium;
+  let totalCostHigh = costReq.anyHigh;
+
+  // 指定菌种也消耗对应等级的手牌
+  for (const spec of costReq.specifics) {
+    const haveCount = hand.filter(c => c.name === spec.name).length;
+    const shortage = Math.max(0, spec.count - haveCount);
+    const usedFromLevel = Math.min(haveCount, spec.count);
+
+    // 确定该菌种的等级
+    const specCard = hand.find(c => c.name === spec.name);
+    if (specCard) {
+      if (specCard.level === 'low') totalCostLow += shortage;
+      else if (specCard.level === 'medium') totalCostMid += shortage;
+      else if (specCard.level === 'high') totalCostHigh += shortage;
+    } else {
+      // 手中没有该菌种，全部算作缺失（需要用任意牌替代）
+      // 尝试从 gameData 推断等级
+      const allCards = MUSHROOM_CARDS.filter(c => c.name === spec.name);
+      if (allCards.length > 0) {
+        if (allCards[0].level === 'low') totalCostLow += spec.count;
+        else if (allCards[0].level === 'medium') totalCostMid += spec.count;
+        else totalCostHigh += spec.count;
+      }
+    }
+  }
+
+  // 步骤 3：计算 missing 和 leftover
+  let missing = 0;
+  let leftover = 0;
+
+  // 低级
+  if (playerLow < totalCostLow) {
+    missing += (totalCostLow - playerLow);
+  } else {
+    leftover += (playerLow - totalCostLow);
+  }
+
+  // 中级
+  if (playerMid < totalCostMid) {
+    missing += (totalCostMid - playerMid);
+  } else {
+    leftover += (playerMid - totalCostMid);
+  }
+
+  // 高级
+  if (playerHigh < totalCostHigh) {
+    missing += (totalCostHigh - playerHigh);
+  } else {
+    leftover += (playerHigh - totalCostHigh);
+  }
+
+  // 步骤 4：结算判定
+  if (missing === 0) return true;
+
+  // 检查阿婆馆效果
+  const hasSubstitute = playerData.finishedOrders.some(o => o.effect_id === 'perm_substitute');
+  if (hasSubstitute && leftover >= missing * 2) {
+    return true;
+  }
+
+  return false;
+}
+
+/**
+ * 扣除玩家手牌来支付订单消耗
+ * 逻辑：先扣除指定菌种 → 再扣除任意等级 → 最后用剩余牌 2换1 替代
+ */
 function deductCost(hand, order, playerData) {
-  const cost = order.cost;
-  const toRemove = [];
-  const usedIndices = new Set();
+  const costReq = parseOrderCost(order.cost);
+  const toRemove = new Set();
   const hasSubstitute = playerData.finishedOrders.some(o => o.effect_id === 'perm_substitute');
 
   // 1. 先扣除指定菌种
-  const specificMatches = [...cost.matchAll(/([^+×x\s]+)[×x](\d+)/gi)];
-  for (const match of specificMatches) {
-    const name = match[1].trim();
-    const count = parseInt(match[2]);
-    if (name.startsWith('任意')) continue;
-
+  for (const spec of costReq.specifics) {
     let removed = 0;
-    for (let i = 0; i < hand.length && removed < count; i++) {
-      if (!usedIndices.has(i) && hand[i].name === name) {
-        toRemove.push(i);
-        usedIndices.add(i);
+    for (let i = 0; i < hand.length && removed < spec.count; i++) {
+      if (!toRemove.has(i) && hand[i].name === spec.name) {
+        toRemove.add(i);
         removed++;
       }
     }
-
-    // 如果不足且拥有 perm_substitute，用2张任意替代
-    if (removed < count && hasSubstitute) {
-      const needSubstitute = (count - removed) * 2;
+    // 如果不足且拥有 perm_substitute，用 2 张任意替代
+    if (removed < spec.count && hasSubstitute) {
+      const needSubstitute = (spec.count - removed) * 2;
       let substituted = 0;
+      // 优先扣除低级牌
       for (let i = 0; i < hand.length && substituted < needSubstitute; i++) {
-        if (!usedIndices.has(i)) {
-          toRemove.push(i);
-          usedIndices.add(i);
+        if (!toRemove.has(i) && hand[i].level === 'low') {
+          toRemove.add(i);
+          substituted++;
+        }
+      }
+      // 再扣中级
+      for (let i = 0; i < hand.length && substituted < needSubstitute; i++) {
+        if (!toRemove.has(i) && hand[i].level === 'medium') {
+          toRemove.add(i);
+          substituted++;
+        }
+      }
+      // 最后扣高级
+      for (let i = 0; i < hand.length && substituted < needSubstitute; i++) {
+        if (!toRemove.has(i) && hand[i].level === 'high') {
+          toRemove.add(i);
           substituted++;
         }
       }
@@ -1006,26 +1081,27 @@ function deductCost(hand, order, playerData) {
   }
 
   // 2. 扣除任意低级
-  const anyLowMatch = cost.match(/任意低级[×x](\d+)/i);
-  if (anyLowMatch) {
-    const count = parseInt(anyLowMatch[1]);
+  if (costReq.anyLow > 0) {
     let removed = 0;
-    // 先扣低级
-    for (let i = 0; i < hand.length && removed < count; i++) {
-      if (!usedIndices.has(i) && hand[i].level === 'low') {
-        toRemove.push(i);
-        usedIndices.add(i);
+    for (let i = 0; i < hand.length && removed < costReq.anyLow; i++) {
+      if (!toRemove.has(i) && hand[i].level === 'low') {
+        toRemove.add(i);
         removed++;
       }
     }
     // 不足且拥有 perm_substitute，用其他等级替代（2换1）
-    if (removed < count && hasSubstitute) {
-      const needSubstitute = (count - removed) * 2;
+    if (removed < costReq.anyLow && hasSubstitute) {
+      const needSubstitute = (costReq.anyLow - removed) * 2;
       let substituted = 0;
       for (let i = 0; i < hand.length && substituted < needSubstitute; i++) {
-        if (!usedIndices.has(i)) {
-          toRemove.push(i);
-          usedIndices.add(i);
+        if (!toRemove.has(i) && hand[i].level === 'medium') {
+          toRemove.add(i);
+          substituted++;
+        }
+      }
+      for (let i = 0; i < hand.length && substituted < needSubstitute; i++) {
+        if (!toRemove.has(i) && hand[i].level === 'high') {
+          toRemove.add(i);
           substituted++;
         }
       }
@@ -1033,37 +1109,34 @@ function deductCost(hand, order, playerData) {
   }
 
   // 3. 扣除任意中级
-  const anyMediumMatch = cost.match(/任意中级[×x](\d+)/i);
-  if (anyMediumMatch) {
-    const count = parseInt(anyMediumMatch[1]);
+  if (costReq.anyMedium > 0) {
     let removed = 0;
-    for (let i = 0; i < hand.length && removed < count; i++) {
-      if (!usedIndices.has(i) && hand[i].level === 'medium') {
-        toRemove.push(i);
-        usedIndices.add(i);
+    for (let i = 0; i < hand.length && removed < costReq.anyMedium; i++) {
+      if (!toRemove.has(i) && hand[i].level === 'medium') {
+        toRemove.add(i);
         removed++;
       }
     }
   }
 
   // 4. 扣除任意高级
-  const anyHighMatch = cost.match(/任意高级[×x](\d+)/i);
-  if (anyHighMatch) {
-    const count = parseInt(anyHighMatch[1]);
+  if (costReq.anyHigh > 0) {
     let removed = 0;
-    for (let i = 0; i < hand.length && removed < count; i++) {
-      if (!usedIndices.has(i) && hand[i].level === 'high') {
-        toRemove.push(i);
-        usedIndices.add(i);
+    for (let i = 0; i < hand.length && removed < costReq.anyHigh; i++) {
+      if (!toRemove.has(i) && hand[i].level === 'high') {
+        toRemove.add(i);
         removed++;
       }
     }
   }
 
-  // 从后往前删除
-  toRemove.sort((a, b) => b - a).forEach(idx => {
+  // 从后往前删除（避免索引偏移）
+  const sortedIndices = [...toRemove].sort((a, b) => b - a);
+  sortedIndices.forEach(idx => {
     GameState.discardPile.push(hand.splice(idx, 1)[0]);
   });
+
+  console.log(`[Cost] 扣除了 ${sortedIndices.length} 张牌`);
 }
 
 // ======================== 14. 回合管理 ========================
@@ -1092,6 +1165,7 @@ function bindLongPress(el, cardData, type) {
 
   const showZoom = () => {
     isLongPress = true;
+    isLongPressAction = true; // 设置全局标志位，拦截后续 click
     const content = $('#card-zoom-content');
 
     if (type === 'mushroom') {
